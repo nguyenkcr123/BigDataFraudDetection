@@ -1,4 +1,4 @@
-"""Replay PaySim, Fraud Ecommerce, or synthetic transactions into Kafka."""
+"""Replay PaySim, Ecommerce, checkout, or synthetic transactions into Kafka."""
 
 import csv
 from datetime import datetime
@@ -14,9 +14,11 @@ from uuid import uuid4
 from redis.exceptions import RedisError
 
 if __package__:
+    from .ecommerce_checkout import CHECKOUT_SOURCE, checkout_events
     from .ecommerce_data import ecommerce_events
     from .replay_control import ReplayGate, replay_control_from_env
 else:
+    from ecommerce_checkout import CHECKOUT_SOURCE, checkout_events
     from ecommerce_data import ecommerce_events
     from replay_control import ReplayGate, replay_control_from_env
 
@@ -26,6 +28,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_PATHS = {
     "paysim": "data/paysim.csv",
     "ecommerce": "data/Fraud_Data.csv",
+    CHECKOUT_SOURCE: "data/external/ecommerce_fraud_first_100k.csv",
     "synthetic": "data/synthetic_fraud.csv",
 }
 
@@ -47,6 +50,9 @@ def financial_event(row):
 
 
 def events(source, path, min_step=0, min_purchase_time=None):
+    if source == CHECKOUT_SOURCE:
+        yield from checkout_events(path, min_purchase_time)
+        return
     if source == "ecommerce":
         for event in ecommerce_events(path):
             purchase = event.pop("purchase_time")

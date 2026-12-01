@@ -1,7 +1,6 @@
 """Evaluate pre-transaction history for transfer fraud on SynSEPA and a separate replay."""
 
 import argparse
-from hashlib import file_digest
 import json
 from pathlib import Path
 
@@ -9,7 +8,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score
 
-from scripts.benchmark_fraud import evaluate
+from scripts.benchmark_fraud import evaluate, file_sha256
 
 
 EVENT_FEATURES = ("amount", "hour", "day_of_week")
@@ -200,8 +199,7 @@ def run(args):
     for name, model in models.items():
         model.save_model(str(filenames[name]))
     replay.join(replay_features[list(HISTORY_FEATURES)]).assign(**replay_predictions).to_csv(replay_path, index=False)
-    with args.input.open("rb") as stream:
-        digest = file_digest(stream, "sha256").hexdigest()
+    digest = file_sha256(args.input)
     report = {
         "data": {"source": "https://huggingface.co/datasets/EpiphanyTech/SynSEPA", "sha256": digest},
         "split": {"train_before": args.train_before.isoformat(), "validation_before": args.validation_before.isoformat(),

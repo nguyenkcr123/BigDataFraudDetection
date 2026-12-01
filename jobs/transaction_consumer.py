@@ -16,6 +16,7 @@ from pyspark.sql.types import (
 )
 
 from jobs.delta_writer import configure_spark_for_delta, write_delta_batch
+from scripts.ecommerce_checkout import CHECKOUT_CATEGORICAL, CHECKOUT_MODEL_NUMERIC, CHECKOUT_NUMERIC, CHECKOUT_SOURCE, checkout_booster
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -49,6 +50,10 @@ EVENT_SCHEMA = StructType([
     StructField("traffic_source", StringType()),
     StructField("browser", StringType()),
     StructField("device_previous_purchases", LongType()),
+    StructField("checkout_transaction_id", StringType()),
+    StructField("transaction_time", StringType()),
+    *(StructField(name, DoubleType()) for name in CHECKOUT_NUMERIC if name != "amount"),
+    *(StructField(name, StringType()) for name in CHECKOUT_CATEGORICAL),
 ])
 
 # Keep the Ecommerce inputs so the Dashboard can reproduce the stored model score.
@@ -60,6 +65,7 @@ RESULT_COLUMNS = [
     "amount_to_balance_ratio", "blacklist_flag", "rule_fraud_flag", "model_score",
     "autoencoder_score", "model_fraud_flag", "autoencoder_flag", "is_fraud_detected",
     "account_age_seconds", "device_previous_purchases", "traffic_source", "browser",
+    "checkout_transaction_id", "transaction_time", "shipping_distance_km", "avs_match", "cvv_result", "three_ds_flag",
 ]
 RESULT_TYPES = {
     "dataset_source": "VARCHAR(16)", "replay_id": "VARCHAR(64)",
@@ -70,6 +76,9 @@ RESULT_TYPES = {
     "delivery_id": "VARCHAR(64)", "model_version": "VARCHAR(64)",
     "account_age_seconds": "DOUBLE PRECISION", "device_previous_purchases": "BIGINT",
     "traffic_source": "TEXT", "browser": "TEXT",
+    "checkout_transaction_id": "TEXT", "transaction_time": "TEXT",
+    "shipping_distance_km": "DOUBLE PRECISION", "avs_match": "DOUBLE PRECISION",
+    "cvv_result": "DOUBLE PRECISION", "three_ds_flag": "DOUBLE PRECISION",
 }
 MODEL_OUTPUTS = {
     "model_score": DoubleType(), "autoencoder_score": DoubleType(),
@@ -133,13 +142,25 @@ def load_models(paths):
 
     models = {}
     for source, path in paths.items():
-        if source not in {"paysim", "ecommerce"}:
+        if source not in {"paysim", "ecommerce", CHECKOUT_SOURCE}:
             raise ValueError(f"Unsupported model source: {source}")
         try:
             bundle = joblib.load(path)
         except (ImportError, OSError, ValueError) as exc:
             raise RuntimeError(f"Could not load {source}. Train it inside the Docker demo image.") from exc
-        if bundle["source"] != source or bundle["sklearn_version"] != sklearn.__version__:
+        if bundle["source"] != source:
+            raise ValueError(f"Bundle for {source} declares a different source")
+        if source == CHECKOUT_SOURCE:
+            medians, categories = bundle["medians"], bundle["categories"]
+            if len(medians) != len(CHECKOUT_MODEL_NUMERIC) or len(categories) != len(CHECKOUT_CATEGORICAL):
+                raise ValueError("Incompatible Checkout LightGBM feature layout")
+            try:
+                model = checkout_booster(bundle["model_text"])
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                raise RuntimeError("Could not initialize Checkout LightGBM") from exc
+            if model.num_feature() != len(medians) + sum(map(len, categories)):
+                raise ValueError("Checkout LightGBM does not match its input encoding")
+        elif bundle["sklearn_version"] != sklearn.__version__:
             raise ValueError(f"Incompatible {source} model. Rebuild it with scikit-learn {sklearn.__version__}.")
         models[source] = bundle
     logger.info("Models in use: %s", ", ".join(models) or "none (rules and blacklist)")
@@ -205,6 +226,7 @@ def add_model_outputs(rows, model_lookup):
 
     def score_partition(iterator):
         import pandas as pd
+        from scripts.ecommerce_checkout import checkout_scores
         from scripts.fraud_features import scores
 
         while page := list(islice(iterator, 1000)):
@@ -213,6 +235,13 @@ def add_model_outputs(rows, model_lookup):
             # API and synthetic replay both carry PaySim balance fields.
             routing = frame["dataset_source"].replace({"api": "paysim", "synthetic": "paysim"})
             for source, bundle in model_lookup.value.items():
+                if source == CHECKOUT_SOURCE:
+                    mask = (routing.eq(source) & frame["amount"].notna()
+                            & pd.to_datetime(frame["transaction_time"], utc=True, errors="coerce").notna())
+                    if mask.any():
+                        for index, score in zip(frame.index[mask], checkout_scores(bundle, frame.loc[mask])):
+                            result[index] = (float(score), None, int(score >= bundle["threshold"]), None, bundle["version"])
+                    continue
                 required = list(FEATURE_INPUTS[bundle.get("feature_profile", source)])
                 mask = routing.eq(source) & frame[required].notna().all(axis=1)
                 if not mask.any():

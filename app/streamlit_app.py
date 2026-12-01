@@ -22,6 +22,7 @@ from app.alert_email import send_alert_email
 
 from app.monitoring import MIN_FRAUD, MIN_SCORED, PSI_REVIEW, observation_windows, recall_has_dropped, score_psi
 from app.review_store import DECISIONS, LATEST_REVIEW, ReviewConflict, initialize_reviews, record_review
+from scripts.ecommerce_checkout import CHECKOUT_SOURCE
 from scripts.fraud_explain import ExplanationUnavailable, explain_score, load_explainer, model_paths
 from scripts.fraud_features import ECOMMERCE_INPUTS, features
 from scripts.paysim_upload import MAX_UPLOAD_ROWS, SAMPLE_CSV, parse_csv, upload_batch_id
@@ -37,11 +38,12 @@ API_KEY = os.getenv("FRAUD_API_KEY", "")
 REPORT_DIR = Path(os.getenv("FRAUD_REPORT_DIR", "data/experiments"))
 MODEL_DIR = Path(os.getenv("FRAUD_MODEL_DIR", str(REPORT_DIR)))
 TIME_ZONE = "Asia/Ho_Chi_Minh"
-SOURCES = {"paysim": "PaySim", "ecommerce": "Fraud Ecommerce", "synthetic": "Dữ liệu tự sinh",
+SOURCES = {"paysim": "PaySim", "ecommerce": "Fraud Ecommerce", CHECKOUT_SOURCE: "Ecommerce Checkout",
+           "synthetic": "Dữ liệu tự sinh",
            "api": "API", "unknown": "Chưa xác định"}
 TYPES = {"TRANSFER": "Chuyển khoản", "CASH_OUT": "Rút tiền", "CASH_IN": "Nạp tiền",
          "PAYMENT": "Thanh toán", "DEBIT": "Ghi nợ", "ECOMMERCE": "Mua hàng trực tuyến"}
-REASONS = {"model": "Random Forest", "rule": "Luật giao dịch", "blacklist": "Sổ đen",
+REASONS = {"model": "Mô hình chấm điểm", "rule": "Luật giao dịch", "blacklist": "Sổ đen",
            "unknown": "Chưa phân loại", "none": "—"}
 METHODS = {"full_drain_rule": "Luật rút hết số dư", "device_reuse_rule": "Luật tái sử dụng thiết bị",
            "random_forest": "Random Forest", "xgboost": "XGBoost", "autoencoder": "Autoencoder",
@@ -105,7 +107,12 @@ def select_transactions(extra="", joins=""):
         f"{optional_column('account_age_seconds', 'double precision')} AS account_age_seconds, "
         f"{optional_column('device_previous_purchases', 'bigint')} AS device_previous_purchases, "
         f"{optional_column('traffic_source', 'text')} AS traffic_source, "
-        f"{optional_column('browser', 'text')} AS browser {extra} FROM shop.transactions t {joins}"
+        f"{optional_column('browser', 'text')} AS browser, "
+        f"{optional_column('checkout_transaction_id', 'text')} AS checkout_transaction_id, "
+        f"{optional_column('shipping_distance_km', 'double precision')} AS shipping_distance_km, "
+        f"{optional_column('avs_match', 'double precision')} AS avs_match, "
+        f"{optional_column('cvv_result', 'double precision')} AS cvv_result, "
+        f"{optional_column('three_ds_flag', 'double precision')} AS three_ds_flag {extra} FROM shop.transactions t {joins}"
     )
 
 
@@ -167,6 +174,10 @@ def percent(value):
 
 def source_label(source):
     return SOURCES.get(source, SOURCES["unknown"])
+
+
+def scoring_model(source):
+    return "LightGBM" if source == CHECKOUT_SOURCE else "Random Forest"
 
 
 def source_picker(key, on_change=None):
@@ -433,14 +444,17 @@ def render_explanation(row, key):
 
 
 def case_facts(row):
-    status = (f"Hệ thống đã phát cảnh báo cho giao dịch này theo {REASONS[row.reason]}."
+    method = scoring_model(row.source) if row.reason == "model" else REASONS[row.reason]
+    status = (f"Hệ thống đã phát cảnh báo cho giao dịch này theo {method}."
               if row.alert else "Hệ thống chưa phát cảnh báo cho giao dịch này.")
     facts = {"trạng thái và lý do": status,
              "thông tin giao dịch": f"{source_label(row.source)} · {TYPES.get(row.type, row.type)} · số tiền {decimal(row.amount)} theo đơn vị gốc.",
              "kiểm tra trước khi kết luận": "Đối chiếu số tiền và thông tin giao dịch với chứng từ, rồi ghi bằng chứng trong hồ sơ duyệt.",
              "thiếu thông tin": "Hồ sơ hiện chưa đủ bằng chứng để trả lời câu hỏi này."}
     if pd.notna(row.score):
-        facts["điểm mô hình"] = f"Điểm Random Forest của giao dịch là {percent(row.score)}."
+        facts["điểm mô hình"] = f"Điểm {scoring_model(row.source)} của giao dịch là {percent(row.score)}."
+    if row.source == CHECKOUT_SOURCE:
+        return facts
     try:
         baseline, effects, threshold = explanation_evidence(row)
     except ExplanationUnavailable as exc:
@@ -557,21 +571,34 @@ def transaction_details(row, show_label=True, key="transaction"):
         a.write(f"**Tài khoản gửi**  {masked(row.sender)}")
         a.write(f"**Tài khoản nhận**  {masked(row.recipient)}")
         b.write("**Trạng thái**  " + ("Có cảnh báo" if row.alert == 1 else "Không cảnh báo"))
-        b.write(f"**Lý do cảnh báo**  {REASONS[row.reason]}")
+        method = scoring_model(row.source) if row.reason == "model" else REASONS[row.reason]
+        b.write(f"**Lý do cảnh báo**  {method}")
         if show_label:
             label = {1: "Gian lận", 0: "Bình thường"}.get(row.label, "Chưa có nhãn")
             if row.source in {"api", "unknown"} or pd.isna(row.replay_id):
                 label = "Chưa có nhãn xác minh"
             b.write(f"**Nhãn tập dữ liệu**  {label}")
-        c.write(f"**Điểm Random Forest**  {percent(row.score)}")
-        c.write(f"**Sai số Autoencoder**  {metric_score(row.ae_score)}")
+        c.write(f"**Điểm {scoring_model(row.source)}**  {percent(row.score)}")
+        if row.source == CHECKOUT_SOURCE:
+            c.write(f"**Khoảng cách giao hàng (km)**  {metric_score(row.shipping_distance_km, 2)}")
+            for label, value, options in (
+                ("AVS", row.avs_match, {0: "Không khớp", 1: "Khớp"}),
+                ("CVV", row.cvv_result, {0: "Không đạt", 1: "Đạt"}),
+                ("3D Secure", row.three_ds_flag, {0: "Không dùng", 1: "Có dùng"}),
+            ):
+                c.write(f"**{label}**  {options.get(value, '—')}")
+        else:
+            c.write(f"**Sai số Autoencoder**  {metric_score(row.ae_score)}")
         with st.expander("Phiên bản mô hình và lượt phát lại"):
             st.text("Phiên bản  " + (str(row.version) if pd.notna(row.version) else "—"))
             st.text("Mã lượt phát  " + (str(row.replay_id) if pd.notna(row.replay_id) else "—"))
+            if row.source == CHECKOUT_SOURCE and pd.notna(row.checkout_transaction_id):
+                st.text(f"Mã giao dịch nguồn  {row.checkout_transaction_id}")
         if row.reason == "rule":
             st.caption("Luật cảnh báo: thiết bị đã xuất hiện ở lượt mua trước." if row.source == "ecommerce" else
                        "Luật cảnh báo: giao dịch chuyển khoản hoặc rút tiền làm cạn số dư ban đầu.")
-        render_explanation(row, key)
+        if row.source != CHECKOUT_SOURCE:
+            render_explanation(row, key)
         if row.source == "ecommerce" and (candidate := ecommerce_challenger()):
             if row[list(ECOMMERCE_INPUTS)].notna().all():
                 matrix = candidate["preprocessing"].transform(features(row.to_frame().T.infer_objects(), "ecommerce"))
@@ -686,7 +713,7 @@ def review_queue():
         return
     filters, order_col, refresh = st.columns([2, 2, 1], vertical_alignment="bottom")
     distribution = filters.empty()
-    order = order_col.selectbox("Thứ tự duyệt", ["Mới nhất", "Điểm Random Forest cao nhất"] if source else ["Mới nhất"],
+    order = order_col.selectbox("Thứ tự duyệt", ["Mới nhất", "Điểm mô hình cao nhất"] if source else ["Mới nhất"],
                                 help="Chọn một nguồn dữ liệu để xếp theo điểm.", on_change=reset_review_page)
     refresh.button("Làm mới hàng đợi", on_click=reset_review_page)
     current = "COALESCE(r.decision, 'pending')"
@@ -718,7 +745,7 @@ def review_queue():
                 f"trên {integer(total)} kết quả · Chọn mã dưới bảng để xem bằng chứng và ghi kết luận.")
         view = pd.DataFrame({"Mã GD": rows.id, "Nguồn": rows.source.map(source_label),
                              "Kết luận duyệt": rows.decision.map(DECISIONS), "Lý do hệ thống": rows.reason.map(REASONS),
-                             "Điểm Random Forest": rows.score.map(percent), "Thời gian": rows.ingested_at.map(local_time)})
+                             "Điểm mô hình": rows.score.map(percent), "Thời gian": rows.ingested_at.map(local_time)})
         selected = case_picker(view, "Mở cảnh báo")
         download_page(view, "canh-bao", page)
         previous, next_ = st.columns(2)
@@ -883,7 +910,7 @@ def monitor_models():
         st.info("Cần giao dịch đã được mô hình chấm để theo dõi.")
         return
     source_col, version_col, time_col = st.columns([1, 1.3, 1])
-    source = source_col.selectbox("Nguồn dữ liệu", ["paysim", "ecommerce", "synthetic", "api"], format_func=source_label)
+    source = source_col.selectbox("Nguồn dữ liệu", ["paysim", "ecommerce", CHECKOUT_SOURCE, "synthetic", "api"], format_func=source_label)
     versions = query("""
         SELECT model_version FROM shop.transactions WHERE dataset_source = :source AND model_score IS NOT NULL
         AND model_version IS NOT NULL GROUP BY model_version ORDER BY max(ingested_at) DESC
@@ -891,7 +918,8 @@ def monitor_models():
     if not versions:
         st.info("Nguồn này chưa có giao dịch được chấm bằng mô hình.")
         return
-    version = version_col.selectbox("Phiên bản Random Forest", versions, format_func=lambda value: value[:12])
+    model_name = scoring_model(source)
+    version = version_col.selectbox(f"Phiên bản {model_name}", versions, format_func=lambda value: value[:12])
     hours = time_col.selectbox("Độ dài mỗi khoảng", [1, 6, 24, 72, 168], index=2, format_func=lambda value: f"{value} giờ")
     latest, windows = model_observations(source, version, hours)
     if pd.isna(latest):
@@ -908,7 +936,7 @@ def monitor_models():
                         "Ca bắt được / ca có nhãn gian lận": f"{integer(row['hits'])} / {integer(fraud)}" if fraud else "—",
                         "Recall": percent(row["hits"] / fraud) if fraud else "—"})
     st.dataframe(pd.DataFrame(records), hide_index=True, use_container_width=True, height=108)
-    st.caption("Recall tính trên giao dịch phát lại đã có nhãn gian lận và được Random Forest chấm. "
+    st.caption(f"Recall tính trên giao dịch phát lại đã có nhãn gian lận và được {model_name} chấm. "
                "Giao dịch API theo dõi phân bố điểm, vì chưa có nhãn đối chứng toàn bộ luồng.")
     psi = score_psi(previous["histogram"], recent["histogram"])
     recall_warning = recall_has_dropped(*(int(row[field]) for row in windows for field in ("hits", "labeled_fraud")))
@@ -918,14 +946,14 @@ def monitor_models():
         st.info(f"Cần ít nhất {MIN_SCORED} giao dịch được chấm ở mỗi khoảng để so sánh phân bố điểm.")
     else:
         with st.container(border=True):
-            section("Điểm Random Forest thay đổi ra sao", f"PSI {decimal(psi, 3)} · ngưỡng gợi ý xem lại {decimal(PSI_REVIEW)}")
+            section(f"Điểm {model_name} thay đổi ra sao", f"PSI {decimal(psi, 3)} · ngưỡng gợi ý xem lại {decimal(PSI_REVIEW)}")
             if psi >= PSI_REVIEW:
                 st.warning("Phân bố điểm đã thay đổi. Đối chiếu dữ liệu và kết quả duyệt trước khi quyết định huấn luyện lại.")
             chart = go.Figure()
             bins = [f"{index * 10}–{(index + 1) * 10}" for index in range(10)]
             for label, row, color in zip(("Khoảng trước", "Khoảng gần nhất"), windows, ("#829bbb", "#245cc2")):
                 chart.add_bar(name=label, x=bins, y=[count / row["scored"] for count in row["histogram"]], marker_color=color)
-            chart.update_layout(height=280, xaxis_title="Điểm Random Forest trên thang 100",
+            chart.update_layout(height=280, xaxis_title=f"Điểm {model_name} trên thang 100",
                                 yaxis=dict(tickformat=".0%", title="Tỷ lệ giao dịch"), margin=dict(l=55, r=12, t=15, b=52))
             st.plotly_chart(chart, use_container_width=True, config={"displayModeBar": False})
     if min(previous["labeled_fraud"], recent["labeled_fraud"]) < MIN_FRAUD:
@@ -969,10 +997,35 @@ def ecommerce_history_results():
                    "Các đặc trưng lịch sử chỉ dùng giao dịch có thời điểm sớm hơn.")
 
 
+def checkout_results():
+    report = load_report("checkout_metrics")
+    record = report.get("metrics", {}).get("lightgbm")
+    if not record:
+        st.info("Chưa có báo cáo đánh giá LightGBM cho Ecommerce Checkout.")
+        return
+    metric_grid([
+        ("Accuracy LightGBM", percent(record["accuracy"]), "Dự đoán đúng / giao dịch", "accent"),
+        ("Precision", percent(record["precision"]), "Cảnh báo đúng / cảnh báo", ""),
+        ("Recall", percent(record["recall"]), "Ca bắt được / ca gian lận", ""),
+        ("F1", percent(record["f1"]), "Kết hợp Precision và Recall", ""),
+    ])
+    with st.container(border=True):
+        sample = report["counts"]["test"]
+        section("Kết quả phân loại LightGBM", f"{integer(sample['transactions'])} giao dịch giả lập trong tập test theo thời gian")
+        for column, (label, key) in zip(st.columns(4), (
+            ("Bắt đúng", "tp"), ("Cảnh báo nhầm", "fp"), ("Bỏ sót", "fn"), ("Bình thường đúng", "tn"),
+        )):
+            column.metric(label, integer(record[key]))
+        st.caption(f"Ngưỡng cảnh báo {percent(report['threshold'])} · Phiên bản {report['model_version'][:12]}")
+
+
 def model_results():
     header("Kết quả mô hình", "So sánh trên tập test và xem mô hình phản ứng ra sao khi hành vi giao dịch thay đổi.")
     selector, _ = st.columns([1, 2])
-    source = selector.selectbox("Tập đánh giá", ["paysim", "ecommerce", "synthetic"], format_func=source_label)
+    source = selector.selectbox("Tập đánh giá", ["paysim", "ecommerce", CHECKOUT_SOURCE, "synthetic"], format_func=source_label)
+    if source == CHECKOUT_SOURCE:
+        checkout_results()
+        return
     if source == "synthetic":
         synthetic_results()
         return

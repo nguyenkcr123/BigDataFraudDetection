@@ -1,6 +1,7 @@
 """Train and evaluate fraud detectors with chronological train/validation/test splits."""
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,14 @@ def load_splits(source, path, train_end_step, validation_end_step, *, include_te
         "column": order, "train_end_inclusive": str(train_end),
         "validation_end_inclusive": str(validation_end),
     }
+
+
+def file_sha256(path):
+    digest = sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def choose_threshold(labels, values):

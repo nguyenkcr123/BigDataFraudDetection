@@ -19,7 +19,7 @@ Below is the high-level architecture of the Big Data Fraud Detection System, det
 2. **Real-time Processing & ML Inference (PySpark)**:
    - **Layer 1: Redis Blacklist Check**: Refreshes the sender blacklist for each micro-batch. Dataset replays exclude this signal by default.
    - **Layer 2: Rule Engine**: Applies heuristic rules (e.g., specific transaction types like `TRANSFER`/`CASH_OUT` combined with high drain ratios).
-   - **Layer 3: Machine Learning Models**: With `FRAUD_MODEL_SOURCES` enabled, a source-specific Random Forest drives alerts and an Autoencoder yields a separate reconstruction score. The rule supplies the decision when a model is unavailable. Redis blacklist matches can override the decision for API events.
+   - **Layer 3: Machine Learning Models**: With `FRAUD_MODEL_SOURCES` enabled, PaySim and Fraud Ecommerce use Random Forest for alerts and an Autoencoder for a separate reconstruction score. Ecommerce Checkout uses LightGBM. The rule supplies the decision when a model is unavailable. Redis blacklist matches can override the decision for API events.
 3. **Storage Sink (Dual-Write Pattern)**:
    - **PostgreSQL**: Stores real-time transactions for immediate display on the Streamlit dashboard (~10k recent records).
    - **Delta Lake (SeaweedFS S3)**: Stores Parquet files and the Delta transaction log for batch analytics and time travel.
@@ -79,6 +79,42 @@ Build and run all Docker services in detached mode:
 docker compose up -d --build
 ```
 Use the lightweight Compose commands in the [thesis demo guide](THUC_NGHIEM_3_DATASET.md) when running the demonstration alongside other desktop applications.
+
+### LightGBM cho Ecommerce Checkout
+
+Checkout dùng bộ dữ liệu giả lập [E-Commerce Fraud Detection của Umut Uygur](https://www.kaggle.com/datasets/umuttuygurr/e-commerce-fraud-detection-dataset), giấy phép CC0. Tải `transactions.csv` từ Kaggle và lưu thành `data/external/ecommerce_fraud_umuttuygurr.csv`. Nguồn `checkout` đọc các trường thanh toán như kết quả AVS, CVV, cờ 3D Secure và khoảng cách giao hàng.
+
+### So sánh ba mô hình trên Ecommerce Checkout
+
+Từ 299.695 giao dịch, lấy 239.756 giao dịch cũ nhất để huấn luyện và 59.939 giao dịch mới nhất để kiểm thử. Tập test có 1.309 ca gian lận. Cả ba mô hình dùng ngưỡng 0,5.
+
+| Mô hình | Accuracy | Precision | Recall | F1 | Bắt đúng | Báo nhầm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decision Tree | 99,19% | 89,97% | 70,59% | 79,11% | 924 | 103 |
+| Random Forest | 99,21% | 96,23% | 66,23% | 78,46% | 867 | 34 |
+| LightGBM | 99,25% | 93,07% | 70,82% | 80,43% | 927 | 69 |
+
+[Báo cáo benchmark toàn bộ dữ liệu](reports/checkout/ecommerce_paper_full_benchmark.json) · [Các mô hình huấn luyện từ mẫu 100.000 dòng trên cùng tập test](reports/checkout/ecommerce_paper_100k_on_full_holdout.json)
+
+Chạy lại benchmark và huấn luyện bản LightGBM cho demo bằng PowerShell ở thư mục project. Lần chạy tiếp theo, chọn tên mới cho file `--output` của benchmark.
+
+```powershell
+docker compose -f docker-compose.demo.yml build producer transaction_consumer
+docker compose -f docker-compose.demo.yml run --rm --no-deps -v ./data:/training-data producer python -m scripts.benchmark_ecommerce_paper --input /training-data/external/ecommerce_fraud_umuttuygurr.csv --output /training-data/experiments/checkout_benchmark_rerun.json
+docker compose -f docker-compose.demo.yml run --rm --no-deps -v ./data:/training-data producer python -m scripts.train_checkout_lightgbm --input /training-data/external/ecommerce_fraud_umuttuygurr.csv --output-dir /training-data/experiments
+$env:FRAUD_MODEL_SOURCES = 'checkout'
+docker compose -f docker-compose.demo.yml up -d transaction_consumer streamlit
+```
+
+`start_demo.bat` tự thêm `checkout` khi có `data/experiments/checkout.joblib` và chưa đặt `FRAUD_MODEL_SOURCES`. Để phát riêng tập test, lấy mốc thời gian từ báo cáo cùng phiên bản mô hình.
+
+```powershell
+$report = Get-Content data/experiments/checkout_metrics.json -Raw | ConvertFrom-Json
+$start = ([DateTimeOffset]$report.test_start).ToString('yyyy-MM-ddTHH:mm:sszzz')
+docker compose -f docker-compose.demo.yml run --rm --no-deps -e DATASET_SOURCE=checkout -e DATASET_PATH=data/external/ecommerce_fraud_umuttuygurr.csv -e "REPLAY_MIN_PURCHASE_TIME=$start" -e REPLAY_LIMIT=0 -e PRODUCER_DELAY=0 producer
+```
+
+Chọn **Ecommerce Checkout** trong **Giao dịch** để xem điểm LightGBM và trong **Kết quả mô hình** để xem benchmark.
 
 ### Trợ lý duyệt cảnh báo và XGBoost Ecommerce
 
