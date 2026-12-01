@@ -13,6 +13,23 @@ CHECKOUT_NUMERIC = (
 )
 CHECKOUT_CATEGORICAL = ("country", "bin_country", "channel", "merchant_category")
 CHECKOUT_MODEL_NUMERIC = (*CHECKOUT_NUMERIC, "purchase_hour", "purchase_day", "amount_to_mean_card")
+CHECKOUT_MODEL_NAMES = {
+    "decision_tree": "Decision Tree", "random_forest": "Random Forest", "lightgbm": "LightGBM",
+}
+
+
+def checkout_estimators(workers, seed=42):
+    from lightgbm import LGBMClassifier
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.tree import DecisionTreeClassifier
+
+    return {
+        "decision_tree": DecisionTreeClassifier(max_depth=10, min_samples_leaf=50, random_state=seed),
+        "random_forest": RandomForestClassifier(n_estimators=120, max_depth=12, min_samples_leaf=10,
+                                                 random_state=seed, n_jobs=workers),
+        "lightgbm": LGBMClassifier(n_estimators=300, learning_rate=0.05, num_leaves=31, min_child_samples=80,
+                                   random_state=seed, n_jobs=workers, deterministic=True, force_col_wise=True, verbosity=-1),
+    }
 
 
 def utc_timestamp(value):
@@ -65,7 +82,7 @@ def checkout_booster(model_text):
     return Booster(model_str=model_text)
 
 
-def checkout_scores(bundle, rows):
+def checkout_matrix(bundle, rows):
     import numpy as np
 
     frame = checkout_features(rows)
@@ -76,4 +93,15 @@ def checkout_scores(bundle, rows):
         for category in categories:
             matches = values.isna() if category is None else values.eq(category).fillna(False)
             inputs.append(matches.to_numpy(dtype=bool)[:, None])
-    return checkout_booster(bundle["model_text"]).predict(np.concatenate(inputs, axis=1), num_threads=1)
+    return np.concatenate(inputs, axis=1)
+
+
+def checkout_scores(bundle, rows):
+    return checkout_booster(bundle["model_text"]).predict(checkout_matrix(bundle, rows), num_threads=1)
+
+
+def checkout_comparison_scores(bundle, rows):
+    matrix = checkout_matrix(bundle, rows)
+    scores = {name: model.predict_proba(matrix)[:, 1] for name, model in bundle["comparison_models"].items()}
+    scores["lightgbm"] = checkout_booster(bundle["model_text"]).predict(matrix, num_threads=1)
+    return scores

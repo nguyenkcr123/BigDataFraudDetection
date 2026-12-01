@@ -1,7 +1,8 @@
 """Dashboard điều tra giao dịch và trình diễn hệ thống phát hiện gian lận."""
 
-from html import escape
 import csv
+from datetime import datetime, timezone
+from html import escape
 from io import StringIO
 import json
 import os
@@ -22,7 +23,9 @@ from app.alert_email import send_alert_email
 
 from app.monitoring import MIN_FRAUD, MIN_SCORED, PSI_REVIEW, observation_windows, recall_has_dropped, score_psi
 from app.review_store import DECISIONS, LATEST_REVIEW, ReviewConflict, initialize_reviews, record_review
-from scripts.ecommerce_checkout import CHECKOUT_SOURCE
+from scripts.ecommerce_checkout import (
+    CHECKOUT_CATEGORICAL, CHECKOUT_MODEL_NAMES, CHECKOUT_SOURCE, checkout_comparison_scores, utc_timestamp,
+)
 from scripts.fraud_explain import ExplanationUnavailable, explain_score, load_explainer, model_paths
 from scripts.fraud_features import ECOMMERCE_INPUTS, features
 from scripts.paysim_upload import MAX_UPLOAD_ROWS, SAMPLE_CSV, parse_csv, upload_batch_id
@@ -997,32 +1000,113 @@ def ecommerce_history_results():
                    "Các đặc trưng lịch sử chỉ dùng giao dịch có thời điểm sớm hơn.")
 
 
-def checkout_results():
-    report = load_report("checkout_metrics")
-    record = report.get("metrics", {}).get("lightgbm")
-    if not record:
-        st.info("Chưa có báo cáo đánh giá LightGBM cho Ecommerce Checkout.")
-        return
-    metric_grid([
-        ("Accuracy LightGBM", percent(record["accuracy"]), "Dự đoán đúng / giao dịch", "accent"),
-        ("Precision", percent(record["precision"]), "Cảnh báo đúng / cảnh báo", ""),
-        ("Recall", percent(record["recall"]), "Ca bắt được / ca gian lận", ""),
-        ("F1", percent(record["f1"]), "Kết hợp Precision và Recall", ""),
-    ])
-    with st.container(border=True):
-        sample = report["counts"]["test"]
-        section("Kết quả phân loại LightGBM", f"{integer(sample['transactions'])} giao dịch giả lập trong tập test theo thời gian")
-        for column, (label, key) in zip(st.columns(4), (
-            ("Bắt đúng", "tp"), ("Cảnh báo nhầm", "fp"), ("Bỏ sót", "fn"), ("Bình thường đúng", "tn"),
+@st.cache_resource(max_entries=1, show_spinner=False)
+def checkout_bundle(path, mtime_ns, size):
+    return joblib.load(path)
+
+
+def checkout_manual_input(bundle):
+    defaults = bundle.get("examples", {}).get("normal", {})
+    moment = utc_timestamp(defaults["transaction_time"]) if defaults else datetime.now(timezone.utc)
+    with st.form("checkout-prediction"):
+        a, b, c = st.columns(3)
+        values = {
+            "amount": a.number_input("Số tiền", min_value=0.0, value=float(defaults.get("amount") or 0), step=0.01),
+            "account_age_days": b.number_input("Tuổi tài khoản (ngày)", min_value=0, value=int(defaults.get("account_age_days") or 0)),
+            "total_transactions_user": c.number_input("Tổng số giao dịch của tài khoản", min_value=0,
+                                                       value=int(defaults.get("total_transactions_user") or 0)),
+            "shipping_distance_km": a.number_input("Khoảng cách giao hàng (km)", min_value=0.0,
+                                                   value=float(defaults.get("shipping_distance_km") or 0), step=0.01),
+            "avg_amount_user": b.number_input("Số tiền giao dịch trung bình", min_value=0.0,
+                                               value=float(defaults.get("avg_amount_user") or 0), step=0.01),
+        }
+        day = c.date_input("Ngày giao dịch (UTC)", value=moment.date())
+        time = c.time_input("Giờ giao dịch (UTC)", value=moment.time(), step=60)
+        values["transaction_time"] = datetime.combine(day, time, tzinfo=timezone.utc).isoformat()
+
+        categories = ("Quốc gia giao dịch", "Quốc gia phát hành thẻ", "Kênh giao dịch", "Danh mục người bán")
+        for column, key, label, options in zip(st.columns(4), CHECKOUT_CATEGORICAL, categories, bundle["categories"]):
+            index = options.index(defaults[key]) if key in defaults and defaults[key] in options else 0
+            values[key] = column.selectbox(label, options, index=index,
+                                           format_func=lambda value: value if value is not None else "Chưa rõ")
+        for column, (key, label) in zip(st.columns(4), (
+            ("promo_used", "Có dùng khuyến mãi"), ("avs_match", "AVS khớp"),
+            ("cvv_result", "CVV đạt"), ("three_ds_flag", "Có dùng 3D Secure"),
         )):
-            column.metric(label, integer(record[key]))
+            values[key] = int(column.checkbox(label, value=bool(defaults.get(key))))
+        return values if st.form_submit_button("Chấm bằng cả 3 mô hình", type="primary") else None
+
+
+def checkout_demo(bundle):
+    examples = bundle.get("examples", {})
+    mode = st.radio("Nguồn giao dịch thử", ["Mẫu kiểm thử", "Nhập giao dịch"] if examples else ["Nhập giao dịch"],
+                    horizontal=True)
+    if mode == "Mẫu kiểm thử":
+        labels = {"fraud": "Giao dịch gian lận", "normal": "Giao dịch bình thường", "disagreement": "Các mô hình bất đồng"}
+        sample = st.selectbox("Chọn mẫu", list(examples), format_func=labels.get)
+        row = examples[sample]
+        label = "Gian lận" if row["is_fraud"] else "Bình thường"
+        st.caption(f"Mã giao dịch {row['transaction_id']} · Nhãn dataset {label} · Số tiền {decimal(row['amount'], 2)}")
+        if not st.button("Chấm bằng cả 3 mô hình", type="primary"):
+            return
+    else:
+        row = checkout_manual_input(bundle)
+        if row is None:
+            return
+    try:
+        scores = checkout_comparison_scores(bundle, pd.DataFrame([row]))
+    except (ImportError, ValueError, RuntimeError):
+        st.error("Không chấm được giao dịch. Kiểm tra dữ liệu đầu vào và môi trường chạy mô hình Checkout.")
+        return
+    for column, (key, label) in zip(st.columns(3), CHECKOUT_MODEL_NAMES.items()):
+        score = float(scores[key][0])
+        column.metric(label, percent(score))
+        column.write("Có cảnh báo" if score >= bundle["threshold"] else "Không có cảnh báo")
+
+
+def checkout_results():
+    path = MODEL_DIR / "checkout.joblib"
+    bundle = {}
+    try:
+        info = path.stat()
+        bundle = checkout_bundle(path, info.st_mtime_ns, info.st_size)
+    except FileNotFoundError:
+        pass
+    except (OSError, ImportError, ValueError):
+        st.warning("Không mở được gói mô hình Ecommerce Checkout.")
+
+    report = bundle.get("evaluation") or load_report("checkout_metrics")
+    metrics = report.get("metrics", {})
+    if not metrics:
+        st.info("Chưa có báo cáo đánh giá cho Ecommerce Checkout.")
+        return
+
+    with st.container(border=True):
+        train, test = (report["counts"][period] for period in ("train", "test"))
+        section("Benchmark Ecommerce Checkout", f"{integer(train['transactions'])} giao dịch train · "
+                f"{integer(test['transactions'])} giao dịch test theo thời gian · {integer(test['fraud'])} ca gian lận trong test")
+        st.dataframe(pd.DataFrame([
+            {"Mô hình": label, "Accuracy": percent(metrics[key]["accuracy"]),
+             "Precision": percent(metrics[key]["precision"]), "Recall": percent(metrics[key]["recall"]),
+             "F1": percent(metrics[key]["f1"]), "Bắt đúng": metrics[key]["tp"],
+             "Báo nhầm": metrics[key]["fp"], "Bỏ sót": metrics[key]["fn"]}
+            for key, label in CHECKOUT_MODEL_NAMES.items() if key in metrics
+        ]), hide_index=True, use_container_width=True, height=35 * (1 + len(metrics)) + 3)
         st.caption(f"Ngưỡng cảnh báo {percent(report['threshold'])} · Phiên bản {report['model_version'][:12]}")
+
+    with st.container(border=True):
+        section("Chấm thử một giao dịch", "So sánh điểm rủi ro và quyết định của ba mô hình trên cùng đầu vào.")
+        if set(bundle.get("comparison_models", {})) == {"decision_tree", "random_forest"}:
+            checkout_demo(bundle)
+        else:
+            st.info("Hãy huấn luyện gói Checkout có đủ ba mô hình để chấm thử trên dashboard.")
 
 
 def model_results():
     header("Kết quả mô hình", "So sánh trên tập test và xem mô hình phản ứng ra sao khi hành vi giao dịch thay đổi.")
     selector, _ = st.columns([1, 2])
-    source = selector.selectbox("Tập đánh giá", ["paysim", "ecommerce", CHECKOUT_SOURCE, "synthetic"], format_func=source_label)
+    source = selector.selectbox("Tập đánh giá", ["paysim", "ecommerce", CHECKOUT_SOURCE, "synthetic"],
+                                format_func=source_label, key="evaluation_source")
     if source == CHECKOUT_SOURCE:
         checkout_results()
         return
@@ -1289,6 +1373,9 @@ def demo():
                       args=({"dashboard_page": "Theo dõi mô hình"},), use_container_width=True)
             st.button("Mở kết quả mô hình", on_click=st.session_state.update,
                       args=({"dashboard_page": "Kết quả mô hình"},), use_container_width=True)
+            st.button("So sánh 3 mô hình Checkout", on_click=st.session_state.update,
+                      args=({"dashboard_page": "Kết quả mô hình", "evaluation_source": CHECKOUT_SOURCE},),
+                      use_container_width=True)
         proof = load_report("lakehouse_verification")
         if {"transactions", "alerts"} <= proof.keys():
             with st.container(border=True):
@@ -1298,6 +1385,9 @@ def demo():
                 b.metric("Cảnh báo khớp", integer(proof["alerts"]))
                 st.caption(f"Đối chiếu PostgreSQL với Delta Lake · Lượt phát {proof.get('replay_id', 'chưa ghi nhận')}.")
 
+
+if "dashboard_page" not in st.session_state and st.query_params.get("view") == "checkout":
+    st.session_state.update(dashboard_page="Kết quả mô hình", evaluation_source=CHECKOUT_SOURCE)
 
 with st.sidebar:
     st.markdown('<div class="side-brand"><span class="side-mark" aria-hidden="true"></span>'

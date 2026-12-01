@@ -96,10 +96,10 @@ Từ 299.695 giao dịch, lấy 239.756 giao dịch cũ nhất để huấn luy�
 
 [Báo cáo benchmark toàn bộ dữ liệu](reports/checkout/ecommerce_paper_full_benchmark.json) · [Các mô hình huấn luyện từ mẫu 100.000 dòng trên cùng tập test](reports/checkout/ecommerce_paper_100k_on_full_holdout.json)
 
-Chạy lại benchmark và huấn luyện bản LightGBM cho demo bằng PowerShell ở thư mục project. Lần chạy tiếp theo, chọn tên mới cho file `--output` của benchmark.
+Chạy lại benchmark và huấn luyện gói ba mô hình cho dashboard bằng PowerShell ở thư mục project. Spark dùng LightGBM để phát cảnh báo trong luồng Checkout. Lần chạy tiếp theo, chọn tên mới cho file `--output` của benchmark.
 
 ```powershell
-docker compose -f docker-compose.demo.yml build producer transaction_consumer
+docker compose -f docker-compose.demo.yml build producer transaction_consumer streamlit
 docker compose -f docker-compose.demo.yml run --rm --no-deps -v ./data:/training-data producer python -m scripts.benchmark_ecommerce_paper --input /training-data/external/ecommerce_fraud_umuttuygurr.csv --output /training-data/experiments/checkout_benchmark_rerun.json
 docker compose -f docker-compose.demo.yml run --rm --no-deps -v ./data:/training-data producer python -m scripts.train_checkout_lightgbm --input /training-data/external/ecommerce_fraud_umuttuygurr.csv --output-dir /training-data/experiments
 $env:FRAUD_MODEL_SOURCES = 'checkout'
@@ -114,7 +114,7 @@ $start = ([DateTimeOffset]$report.test_start).ToString('yyyy-MM-ddTHH:mm:sszzz')
 docker compose -f docker-compose.demo.yml run --rm --no-deps -e DATASET_SOURCE=checkout -e DATASET_PATH=data/external/ecommerce_fraud_umuttuygurr.csv -e "REPLAY_MIN_PURCHASE_TIME=$start" -e REPLAY_LIMIT=0 -e PRODUCER_DELAY=0 producer
 ```
 
-Chọn **Ecommerce Checkout** trong **Giao dịch** để xem điểm LightGBM và trong **Kết quả mô hình** để xem benchmark.
+Mở [Kết quả mô hình Checkout](http://localhost:8501/?view=checkout) để xem benchmark và chấm một giao dịch bằng cả ba mô hình. Có thể chọn mẫu kiểm thử hoặc nhập giao dịch. Chọn **Ecommerce Checkout** trong **Giao dịch** để xem điểm LightGBM của các giao dịch đã qua Kafka và Spark.
 
 ### Trợ lý duyệt cảnh báo và XGBoost Ecommerce
 

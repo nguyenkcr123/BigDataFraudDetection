@@ -21,7 +21,7 @@ if exist "data\paysim.csv" if exist "data\experiments\paysim.joblib" (
     if not defined DEMO_REPLAY_LIMIT set "DEMO_REPLAY_LIMIT=1500"
 )
 if not "%FRAUD_MODEL_SOURCES:checkout=%"=="%FRAUD_MODEL_SOURCES%" (
-    docker compose -f docker-compose.demo.yml build transaction_consumer producer
+    docker compose -f docker-compose.demo.yml build transaction_consumer producer streamlit
     if errorlevel 1 goto startup_error
 )
 docker compose -f docker-compose.demo.yml up -d

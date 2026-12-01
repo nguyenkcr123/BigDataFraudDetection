@@ -7,17 +7,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import average_precision_score
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import OneHotEncoder
-from sklearn.tree import DecisionTreeClassifier
 
 from scripts.benchmark_ecommerce_feedback import lookup_country, performance, target_points
 from scripts.benchmark_ecommerce_target import CHECKOUT_FIELDS, load_ecommerce
 from scripts.benchmark_fraud import file_sha256
-from scripts.ecommerce_checkout import CHECKOUT_CATEGORICAL, checkout_features
+from scripts.ecommerce_checkout import CHECKOUT_CATEGORICAL, checkout_estimators, checkout_features
 
 
 PAPER = "https://nghiencuu.tapchikinhtetaichinh.vn/ung-dung-mo-hinh-hoc-may-trong-phat-hien-va-ngan-chan-gian-lan-giao-dich-thuong-mai-dien-tu-nghien-cuu-thuc-nghiem-tren-tap-du-lieu-lon-173654.html"
@@ -80,16 +78,8 @@ def run(args):
         training = preprocessor.fit_transform(matrix.iloc[train])
         testing = preprocessor.transform(matrix.iloc[test])
         truth = labels[test]
-        models = {
-            "decision_tree": DecisionTreeClassifier(max_depth=10, min_samples_leaf=50, random_state=SEED),
-            "random_forest": RandomForestClassifier(n_estimators=120, max_depth=12, min_samples_leaf=10,
-                                                     random_state=SEED, n_jobs=args.workers),
-            "lightgbm": lightgbm.LGBMClassifier(n_estimators=300, learning_rate=0.05, num_leaves=31,
-                                                min_child_samples=80, random_state=SEED, n_jobs=args.workers,
-                                                deterministic=True, force_col_wise=True, verbosity=-1),
-        }
         metrics = {}
-        for name, model in models.items():
+        for name, model in checkout_estimators(args.workers, SEED).items():
             print(f"Training {name} for {method} ({len(train):,}/{len(test):,} rows)", flush=True)
             model.fit(training, labels[train])
             scores = (model.booster_.predict(testing, num_threads=args.workers) if name == "lightgbm"
