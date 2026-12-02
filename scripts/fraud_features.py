@@ -63,3 +63,21 @@ def scores(bundle, rows):
         "random_forest": bundle["random_forest"].predict_proba(matrix)[:, 1],
         "autoencoder": np.mean((bundle["autoencoder"].predict(matrix) - matrix) ** 2, axis=1),
     }
+
+
+def paysim_lightgbm_features(rows):
+    """Build pre-transaction inputs for the LightGBM PaySim candidate."""
+    frame = features(rows, "paysim_pre")
+    amount = rows["amount"].to_numpy()
+    origin = rows["oldbalanceOrg"].to_numpy()
+    recipient = rows["oldbalanceDest"].to_numpy()
+    implied_balance = origin - amount
+    log_amount = np.log1p(amount)
+    inputs = frame.drop(columns="type").assign(
+        log_balance_after_implied=np.sign(implied_balance) * np.log1p(abs(implied_balance)),
+        log_amount_vs_origin=log_amount - np.log1p(origin),
+        log_amount_vs_recipient=log_amount - np.log1p(recipient),
+    )
+    for kind in (*PAYSIM_TYPES, "CASH_IN", "PAYMENT", "DEBIT"):
+        inputs[f"type_{kind}"] = frame["type"].eq(kind)
+    return inputs.astype("float32")
