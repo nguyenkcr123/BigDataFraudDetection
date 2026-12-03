@@ -1,16 +1,31 @@
 # Quyết định model Ecommerce Checkout
 
-- Dùng ensemble **60% CatBoost + 40% Random Forest** làm kiến trúc đã chốt cho nhánh Ecommerce Checkout. Các lượt làm việc sau dùng lại bundle đã huấn luyện và tiếp tục từ benchmark bên dưới. Chỉ mở lại vòng so sánh kiến trúc hoặc thử lại model soup khi người dùng yêu cầu.
-- Bundle đã chốt nằm tại `data/experiments/checkout-ensemble-v1/checkout_ensemble_guarded.joblib`. Ngưỡng của ensemble độc lập là `0.4742188536516528`. File model và các báo cáo trong `data/` được lưu cục bộ theo `.gitignore`.
-- Trên tập Checkout cuối theo thời gian gồm 59.939 giao dịch và 1.309 ca fraud, ensemble độc lập bắt 954 ca với 47 báo nhầm. LightGBM Checkout trước đó bắt 927 ca với 69 báo nhầm. Nguồn kết quả là `data/experiments/checkout-ensemble-v1/checkout_ensemble_guardrail_report.json`.
-- Khi thử hiệu chỉnh cảnh báo hoặc bổ sung rule cho Checkout, giữ nguyên ensemble và dùng tập validation theo thời gian để chọn rule và ngưỡng. Đối chiếu với ensemble độc lập ở cùng ngân sách báo nhầm. Các kết quả hiện có dùng dữ liệu Checkout mô phỏng.
+- Nâng cấp nhánh Ecommerce Checkout lên **Champion 6-Backbone thuần model** (`checkout_pure_6backbone_champion`, **không dùng rule khi chấm điểm**), thay thế mức trần cũ của ensemble 60% CatBoost + 40% Random Forest.
+- Kiến trúc gồm 6 backbone thuộc 5 họ thuật toán khác nhau trên không gian đặc trưng hình học 87 chiều (`scripts/checkout_features_v2.py`), huấn luyện kết hợp dữ liệu thật trước kỳ test cùng ~400.000 giao dịch sinh từ cơ chế phân phối gốc (`scripts/generate_checkout_data.py`, `sample_weight = 0.36`):
+  - `catboost_sym` (10,66%): CatBoost Oblivious Trees (`depth=6`, `border_count=512`)
+  - `catboost_lossguide` (16,24%): CatBoost Leaf-wise (`max_leaves=31`, `border_count=512`)
+  - `xgboost_hist` (19,34%): XGBoost Hist bậc hai (`max_depth=5`, `max_bin=512`)
+  - `lightgbm_highbin` (19,76%): LightGBM High-Bin (`num_leaves=25`, `max_bin=511`)
+  - `random_forest_v2` (12,09%): Random Forest Bagging (`max_depth=18`, `max_features=0.35`)
+  - `neural_plr_resnet` (21,91%): Mạng Deep Tabular `PLR-ResNet-GLU` (Periodic Fourier Embeddings + SwiGLU Residual Network, huấn luyện GPU/MPS và xuất trọng số thuần NumPy trong `scripts/checkout_neural_backbones.py` để suy luận không phụ thuộc PyTorch).
+- Điểm đầu ra kết hợp thuần xác suất mô hình (`65% log-odds pooling + 35% linear probability pooling`, `logit_scale = 1.112156`). Bundle lưu tại `data/experiments/checkout-pure-champion-v1/checkout_pure_champion.joblib` (ngưỡng mặc định chọn theo F1 cực đại trên validation theo thời gian: `0.5645892668184029`). Báo cáo chi tiết nằm tại `data/experiments/checkout-pure-champion-v1/checkout_pure_champion_report.json`.
+- Trên tập Checkout cuối theo thời gian gồm **59.939 giao dịch và 1.309 ca fraud**, Champion 6-Backbone thuần model đạt **AP = 0.86162**, **ROC-AUC = 0.97636**, bắt **970 ca với 45 báo nhầm** (`Precision = 95,57%`, `Recall = 74,10%`, `F1 = 83,48%`) — vượt trội Pareto (bắt nhiều fraud hơn đồng thời ít báo nhầm hơn) so với mọi phương án trước đó:
+  - Ensemble 60/40 cũ (`checkout_ensemble_guarded.joblib`, ngưỡng `0.4742188536516528`): 954 ca bắt được / 47 báo nhầm (`AP = 0.85578`).
+  - Thử nghiệm mở rộng CatBoost offline trước đó: 957 ca / 48 báo nhầm.
+  - Candidate gắn thêm rule lịch sử (`checkout_hybrid.py`): 956 ca / 51 báo nhầm (955 ca ở 47 báo nhầm).
+  - LightGBM Checkout cũ (`checkout.joblib`): 927 ca / 69 báo nhầm (`AP = 0.84151`).
+  - Random Forest cũ + rule dự phòng Spark: 867 ca / 33–34 báo nhầm (`AP = 0.84191`).
+- Khi đối chiếu ngang ngân sách báo nhầm trên tập test (không dùng rule):
+  - Tại **34 báo nhầm**: Champion bắt **961 ca** (so với 941 ca của Ensemble 60/40 và 867 ca của Random Forest cũ + rule).
+  - Tại **47 báo nhầm**: Champion bắt **974 ca** (so với 954 ca của Ensemble 60/40 và 955 ca của bản có rule).
+  - Tại **69 báo nhầm**: Champion bắt **988 ca** (so với 927 ca của LightGBM cũ).
+- Trên hai tập kiểm chứng tổng hợp 60.000 dòng hoàn toàn mới (seed độc lập), ở ngân sách 8 FP / 10.000 giao dịch hợp lệ (`46 FP`): Champion bắt **1.092/1.425 ca** (`AP = 0.8859`, so với 1.059 của Ensemble 60/40 và 1.000 của RF cũ) trên tập IID và **1.338/1.728 ca** (`AP = 0.8942`, so với 1.233 của Ensemble 60/40 và 1.178 của RF cũ) trên tập dịch chuyển cận biên khó.
+- Huấn luyện lại và xuất báo cáo bằng `python -m scripts.checkout_pure_champion --workers 8`; chấm điểm CSV thuần model bằng `python -m scripts.checkout_pure_champion --score-only --input <in.csv> --score-output <out.csv>`.
 
-## Quyết định về rule
+## Lịch sử đối chứng về rule
 
-- Giữ **ensemble độc lập** làm phương án cảnh báo Checkout đã chốt. Rule thử nghiệm tốt nhất về validation trừ 0,10 điểm với người dùng đã có ít nhất ba giao dịch trước, từng thanh toán ít nhất hai lần cùng quốc gia và số tiền hiện tại không quá 1,5 lần trung bình trước đó.
-- Trên tập cuối, rule này bắt 956 ca với 51 báo nhầm. Khi so ngang 47 báo nhầm, rule bắt 955 ca, thêm một ca so với ensemble độc lập. Kết quả giữa các cửa sổ theo thời gian chưa ổn định, nên rule này được lưu cho thử nghiệm offline.
-- Mã chấm điểm nằm tại `scripts/checkout_hybrid.py`. Chính sách thử nghiệm và báo cáo nằm tại `data/experiments/checkout-hybrid-v2/checkout_hybrid_candidate.json` và `data/experiments/checkout-hybrid-v2/checkout_hybrid_report.json`. Khi chấm rule lịch sử, cung cấp CSV gồm cả các giao dịch trước kỳ cần chấm để tái tạo lịch sử. Các giao dịch cùng giây được xử lý như đồng thời.
-- Đối chứng thêm trên cùng tập Checkout với Random Forest trong bundle Checkout cũ và rule dự phòng Spark cho kết quả 867 ca bắt được và 34 báo nhầm. Ensemble độc lập bắt 954 ca với 47 báo nhầm ở ngưỡng đã lưu. So ngang 34 báo nhầm trên tập test, ensemble bắt 941 ca. Rule cũ không khớp giao dịch Checkout nào. Báo cáo nằm tại `data/experiments/checkout-ensemble-v1/checkout_random_forest_legacy_rules_vs_ensemble.json`.
+- Giữ chính sách **chấm điểm thuần model (không dùng rule)** cho Checkout Champion.
+- Các thử nghiệm rule lịch sử trước đây trên nền Ensemble 60/40 được lưu lại tại `scripts/checkout_hybrid.py` để tham khảo offline (tốt nhất trước đây chỉ đạt 956 ca / 51 báo nhầm, thấp hơn mức 970 ca / 45 báo nhầm của Champion thuần model).
 
 ## Kiểm thử trên nhiều bộ dữ liệu
 

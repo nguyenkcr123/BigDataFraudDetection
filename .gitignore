@@ -5,7 +5,15 @@ __pycache__/
 
 # C extensions
 *.so
-data/
+data/*
+!data/experiments/
+data/experiments/*
+!data/experiments/checkout.joblib
+!data/experiments/checkout_metrics.json
+!data/experiments/checkout-pure-champion-v1/
+data/experiments/checkout-pure-champion-v1/*
+!data/experiments/checkout-pure-champion-v1/checkout_pure_champion.joblib
+!data/experiments/checkout-pure-champion-v1/checkout_pure_champion_report.json
 dashboard-accounts.json
 dashboard-demo-accounts.json
 dashboard-demo-login.txt
